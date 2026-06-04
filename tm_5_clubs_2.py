@@ -1,107 +1,77 @@
+from __future__ import annotations
+
 import os
-import threading
-import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import sys
 
 import requests
 
-from tm_common import extract_id_from_url, load_json, request_with_retries, save_json
+from tm_common import extract_id_from_url, load_json, request, save_json
 
-CLUBS_URL_FILE = "tm_clubs_urls.json"
-CLUBS_FILE = "tm_clubs.json"
-API_BASE_URL = "http://localhost:8000"
-MAX_WORKERS = int(os.getenv("TM_CLUBS_WORKERS", "10"))
-REQUEST_DELAY_SEC = float(os.getenv("TM_CLUBS_REQUEST_DELAY", "0"))
-MAX_RETRIES = int(os.getenv("TM_CLUBS_MAX_RETRIES", "3"))
-
-_thread_local = threading.local()
+CLUBS_URL_FILE = os.getenv("TM_CLUBS_URLS_FILE", "tm_clubs_urls.json")
+CLUBS_FILE = os.getenv("TM_CLUBS_FILE", "tm_clubs.json")
+API_BASE_URL = os.getenv("TM_API_BASE_URL", "http://localhost:8000")
 
 
-def get_thread_session():
-    session = getattr(_thread_local, "session", None)
-    if session is None:
-        session = requests.Session()
-        _thread_local.session = session
-    return session
-
-
-def fetch_club_profile(club_id, max_retries=MAX_RETRIES):
+def fetch_club_profile(club_id):
     api_url = f"{API_BASE_URL}/clubs/{club_id}/profile"
-    session = get_thread_session()
-
+    print(f"    FETCH club_profile id={club_id}", flush=True)
     try:
-        response = request_with_retries(
-            session,
-            "GET",
-            api_url,
-            timeout=15,
-            max_retries=max_retries,
-            retry_statuses={503},
-        )
-        if response.status_code == 503:
-            return None
-        response.raise_for_status()
-        return response.json()
-    except requests.RequestException:
+        resp = request("GET", api_url, timeout=20, use_cache=True)
+    except requests.RequestException as exc:
+        print(f"    EXC: {exc}", flush=True)
         return None
-
-
-def fetch_for_club(club):
-    club_url = club.get("url")
-    club_id = club.get("id") or extract_id_from_url(club_url, "club")
-    if not club_id:
+    if resp.status_code == 503:
+        print(f"    SKIP club_profile id={club_id} status=503", flush=True)
         return None
-
-    profile = fetch_club_profile(club_id)
-
-    if REQUEST_DELAY_SEC > 0:
-        time.sleep(REQUEST_DELAY_SEC)
-
-    return {
-        "id": str(club_id),
-        "name": club.get("name"),
-        "url": club_url,
-        "profile": profile,
-    }
+    if resp.status_code >= 400:
+        print(f"    SKIP club_profile id={club_id} status={resp.status_code}", flush=True)
+        return None
+    try:
+        return resp.json()
+    except ValueError:
+        return None
 
 
 def main():
     clubs = load_json(CLUBS_URL_FILE, [])
     if not clubs:
         print(f"Файл {CLUBS_URL_FILE} пуст или не найден")
-        return
+        return 1
 
-    print(f"[4/4 MT] Получаем профили клубов: {len(clubs)}")
-    print(f"Потоков: {MAX_WORKERS}")
+    print(f"[5/7] профили клубов: {len(clubs)}")
+    print(f"API: {API_BASE_URL}")
+    print("Resume cache: используется (см. TM_CACHE_PATH)")
 
-    results = []
-    futures = {}
+    rows = []
+    skipped = 0
+    ok_count = 0
 
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-        for index, club in enumerate(clubs, 1):
-            future = executor.submit(fetch_for_club, club)
-            futures[future] = (index, club)
+    for i, club in enumerate(clubs, 1):
+        club_url = club.get("url")
+        club_id = club.get("id") or extract_id_from_url(club_url, "club")
+        if not club_id:
+            print(f"  [{i}/{len(clubs)}] SKIP club without id url={club_url}", flush=True)
+            skipped += 1
+            continue
 
-        for done_count, future in enumerate(as_completed(futures), 1):
-            index, club = futures[future]
-            club_id = club.get("id") or extract_id_from_url(club.get("url"), "club") or "?"
-            club_name = club.get("name", "")
-            try:
-                item = future.result()
-                if item:
-                    results.append((index, item))
-                    print(f"[{done_count}/{len(clubs)}] OK id={club_id} name={club_name}")
-                else:
-                    print(f"[{done_count}/{len(clubs)}] SKIP id={club_id} name={club_name}")
-            except Exception as exc:
-                print(f"[{done_count}/{len(clubs)}] ERROR id={club_id} name={club_name}: {exc}")
+        profile = fetch_club_profile(club_id)
+        if profile is not None:
+            ok_count += 1
 
-    results.sort(key=lambda x: x[0])
-    clubs_output = [item[1] for item in results]
+        rows.append({
+            "id": str(club_id),
+            "name": club.get("name"),
+            "url": club_url,
+            "profile": profile,
+        })
 
-    save_json(CLUBS_FILE, clubs_output)
-    print(f"\nСохранено: {CLUBS_FILE} ({len(clubs_output)} записей)")
+        status = "OK" if profile else "NO_PROFILE"
+        print(f"  [{i}/{len(clubs)}] {status} club_id={club_id} ok={ok_count}", flush=True)
+
+    save_json(CLUBS_FILE, rows)
+    print(f"\nСохранено: {CLUBS_FILE} ({len(rows)} записей, {skipped} пропущено)")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

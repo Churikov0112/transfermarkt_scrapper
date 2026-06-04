@@ -1,0 +1,7 @@
+requests>=2.31
+beautifulsoup4>=4.12
+lxml>=5.0
+# curl_cffi имитирует TLS fingerprint Chrome — обходит часть Cloudflare-проверок.
+# Если установка не прошла (Linux musl, экзотическая платформа) — tm_common.py
+# автоматически упадёт обратно на requests.
+curl_cffi>=0.7.0
